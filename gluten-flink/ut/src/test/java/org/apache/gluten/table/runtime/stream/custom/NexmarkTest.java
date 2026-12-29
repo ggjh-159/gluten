@@ -28,9 +28,7 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.streaming.runtime.partitioner.StreamPartitioner;
 import org.apache.flink.table.api.EnvironmentSettings;
-import org.apache.flink.table.api.ExplainDetail;
 import org.apache.flink.table.api.Table;
-import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
@@ -70,7 +68,6 @@ import java.util.stream.Collectors;
 
 import static org.apache.flink.runtime.state.KeyGroupRangeAssignment.DEFAULT_LOWER_BOUND_MAX_PARALLELISM;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -339,14 +336,6 @@ public class NexmarkTest {
 
     String insertQuery = sqlStatements[sqlStatements.length - 2].trim();
     if (!insertQuery.isEmpty()) {
-      // Q15 and Q16 retain DISTINCT calls. Expect a planning error, never a failed job.
-      // TODO: Run both queries normally when native DISTINCT support lands.
-      if ("q15.sql".equals(queryFileName) || "q16.sql".equals(queryFileName)) {
-        assertThatThrownBy(() -> tEnv.explainSql(insertQuery, ExplainDetail.JSON_EXECUTION_PLAN))
-            .isInstanceOf(TableException.class)
-            .hasMessageContaining("Velox group aggregation does not support DISTINCT");
-        return;
-      }
       TableResult insertResult = tEnv.executeSql(insertQuery);
       if (kafkaSource) {
         assertThat(checkJobRunningStatus(insertResult, 30000) == true);
@@ -354,7 +343,9 @@ public class NexmarkTest {
         try {
           waitForJobCompletion(insertResult, 30000);
         } catch (ExecutionException e) {
-          if (isCausedByUnsupportedFeature(e)) {
+          if (!"q15.sql".equals(queryFileName)
+              && !"q16.sql".equals(queryFileName)
+              && isCausedByUnsupportedFeature(e)) {
             LOG.warn(
                 "Query {} failed on an unsupported stream feature; skipping result verification",
                 queryFileName,

@@ -19,7 +19,9 @@ package org.apache.gluten.table.runtime.stream.custom;
 import org.apache.gluten.table.runtime.operators.GlutenOneInputOperator;
 import org.apache.gluten.table.runtime.stream.common.GlutenStreamingTestBase;
 
+import io.github.zhztheplayer.velox4j.aggregate.Aggregate;
 import io.github.zhztheplayer.velox4j.plan.GroupAggregationNode;
+import io.github.zhztheplayer.velox4j.plan.GroupAggsHandlerNode;
 
 import org.apache.flink.streaming.api.transformations.OneInputTransformation;
 import org.apache.flink.table.api.DataTypes;
@@ -47,25 +49,36 @@ class GroupAggregateGuardTest extends GlutenStreamingTestBase {
   }
 
   @Test
-  void testDistinctRejectedAtPlanTime() {
-    assertDistinctRejected("COUNT(DISTINCT c)");
+  void testDistinctOffloads() {
+    assertThat(offloaded("COUNT(DISTINCT c)"))
+        .extracting(Aggregate::isDistinct)
+        .containsExactly(true);
   }
 
   @Test
-  void testMixedDistinctRejectedAtPlanTime() {
-    assertDistinctRejected("COUNT(*), COUNT(DISTINCT c) FILTER (WHERE c > 10)");
+  void testMixedDistinctOffloads() {
+    List<Aggregate> calls = offloaded("COUNT(*), COUNT(DISTINCT c) FILTER (WHERE c > 10)");
+    assertThat(calls).extracting(Aggregate::isDistinct).containsExactly(false, true);
+    assertThat(calls.get(1).getMask()).isNotNull();
   }
 
-  private void assertDistinctRejected(String calls) {
-    assertThatThrownBy(
-            () -> explainExecutionPlan("SELECT k, " + calls + " FROM agg_input GROUP BY k"))
+  @Test
+  void testFlinkRejectsMultiArgumentCount() {
+    assertThatThrownBy(() -> offloaded("COUNT(DISTINCT c, k)"))
         .isInstanceOf(TableException.class)
-        .hasMessageContaining("Velox group aggregation does not support DISTINCT");
+        .hasRootCauseMessage("We now only support the count of one field.");
+  }
+
+  @Test
+  void testComplexDistinctRejectedInMixedPlan() {
+    assertThatThrownBy(() -> offloaded("COUNT(*), COUNT(DISTINCT ARRAY[c])"))
+        .isInstanceOf(TableException.class)
+        .hasMessageContaining("Unsupported Velox DISTINCT argument type");
   }
 
   @Test
   void testPlainCountStillOffloads() {
-    assertGroupAggregateOffloaded(tEnv().sqlQuery("SELECT k, COUNT(c) FROM agg_input GROUP BY k"));
+    assertThat(offloaded("COUNT(c)")).extracting(Aggregate::isDistinct).containsExactly(false);
   }
 
   @Test
@@ -79,25 +92,32 @@ class GroupAggregateGuardTest extends GlutenStreamingTestBase {
     String query = "SELECT k, SUM(c) FROM sum_input WHERE k IS NOT NULL GROUP BY k";
     Table result = tEnv().sqlQuery(query);
     assertThat(result.getResolvedSchema().getColumnDataTypes().get(1)).isEqualTo(DataTypes.INT());
-    assertGroupAggregateOffloaded(result);
+    assertThat(offloaded(result)).extracting(Aggregate::isDistinct).containsExactly(false);
 
     // Both values for key 1 arrive in one batch, so the first emission is the wrapped sum.
     assertThat(runQuery(query)).containsExactlyInAnyOrder("+I[1, -2147483648]", "+I[2, null]");
   }
 
-  private void assertGroupAggregateOffloaded(Table result) {
-    assertThat(
-            tEnv()
-                .toChangelogStream(result)
-                .javaStream()
-                .getTransformation()
-                .getTransitivePredecessors())
-        .filteredOn(OneInputTransformation.class::isInstance)
-        .extracting(t -> ((OneInputTransformation<?, ?>) t).getOperator())
-        .anyMatch(
-            op ->
-                op instanceof GlutenOneInputOperator
-                    && ((GlutenOneInputOperator<?, ?>) op).getPlanNode().getNode()
-                        instanceof GroupAggregationNode);
+  private List<Aggregate> offloaded(String calls) {
+    return offloaded(tEnv().sqlQuery("SELECT k, " + calls + " FROM agg_input GROUP BY k"));
+  }
+
+  private List<Aggregate> offloaded(Table result) {
+    GroupAggregationNode node =
+        tEnv()
+            .toChangelogStream(result)
+            .javaStream()
+            .getTransformation()
+            .getTransitivePredecessors()
+            .stream()
+            .filter(OneInputTransformation.class::isInstance)
+            .map(t -> ((OneInputTransformation<?, ?>) t).getOperator())
+            .filter(GlutenOneInputOperator.class::isInstance)
+            .map(op -> ((GlutenOneInputOperator<?, ?>) op).getPlanNode().getNode())
+            .filter(GroupAggregationNode.class::isInstance)
+            .map(GroupAggregationNode.class::cast)
+            .findFirst()
+            .orElseThrow();
+    return ((GroupAggsHandlerNode) node.getAggregation()).getAggregates();
   }
 }

@@ -26,6 +26,9 @@ import io.github.zhztheplayer.velox4j.window.Frame;
 import io.github.zhztheplayer.velox4j.window.WindowFunction;
 import io.github.zhztheplayer.velox4j.window.WindowType;
 
+import org.apache.flink.table.api.TableException;
+import org.apache.flink.table.types.logical.RowType;
+
 import org.apache.calcite.rel.core.AggregateCall;
 
 import java.util.ArrayList;
@@ -35,6 +38,32 @@ import java.util.stream.Collectors;
 
 /** Convertor to convert AggregateCall to velox Aggregate */
 public class AggregateCallConverter {
+
+  /** Check the streaming group aggregation contract before translating the input. */
+  public static void validateGroupDistinctArguments(List<Integer> arguments, RowType inputRowType) {
+    if (arguments.size() != 1) {
+      throw new TableException("Velox group aggregation requires one DISTINCT argument.");
+    }
+    switch (inputRowType.getTypeAt(arguments.get(0)).getTypeRoot()) {
+      case BOOLEAN:
+      case TINYINT:
+      case INTEGER:
+      case BIGINT:
+      case DOUBLE:
+      case DECIMAL:
+      case CHAR:
+      case VARCHAR:
+      case DATE:
+      case TIME_WITHOUT_TIME_ZONE:
+      case TIMESTAMP_WITHOUT_TIME_ZONE:
+      case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+        break;
+      default:
+        throw new TableException(
+            "Unsupported Velox DISTINCT argument type for "
+                + inputRowType.getTypeAt(arguments.get(0)));
+    }
+  }
 
   public static Aggregate toAggregate(
       AggregateCall aggregateCall, io.github.zhztheplayer.velox4j.type.RowType inputType) {

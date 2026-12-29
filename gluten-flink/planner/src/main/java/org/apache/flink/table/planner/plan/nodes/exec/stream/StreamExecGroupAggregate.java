@@ -35,7 +35,6 @@ import org.apache.flink.api.dag.Transformation;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.transformations.OneInputTransformation;
-import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.planner.delegation.PlannerBase;
 import org.apache.flink.table.planner.plan.nodes.exec.ExecEdge;
@@ -166,12 +165,6 @@ public class StreamExecGroupAggregate extends StreamExecAggregateBase {
   protected Transformation<RowData> translateToPlanInternal(
       PlannerBase planner, ExecNodeConfig config) {
 
-    // TODO: Add native DISTINCT support for streaming group aggregation in a follow-up.
-    // Reject the entire node before translating its input or creating a native plan.
-    if (Arrays.stream(aggCalls).anyMatch(AggregateCall::isDistinct)) {
-      throw new TableException("Velox group aggregation does not support DISTINCT aggregates yet.");
-    }
-
     final long stateRetentionTime =
         StateMetadata.getStateTtlForOneInputOperator(config, stateMetadataList);
     if (grouping.length > 0 && stateRetentionTime < 0) {
@@ -182,11 +175,16 @@ public class StreamExecGroupAggregate extends StreamExecAggregateBase {
     }
 
     final ExecEdge inputEdge = getInputEdges().get(0);
-    final Transformation<RowData> inputTransform =
-        (Transformation<RowData>) inputEdge.translateToPlan(planner);
     final RowType inputRowType = (RowType) inputEdge.getOutputType();
 
     // --- Begin Gluten-specific code changes ---
+    for (AggregateCall call : aggCalls) {
+      if (call.isDistinct()) {
+        AggregateCallConverter.validateGroupDistinctArguments(call.getArgList(), inputRowType);
+      }
+    }
+    final Transformation<RowData> inputTransform =
+        (Transformation<RowData>) inputEdge.translateToPlan(planner);
     io.github.zhztheplayer.velox4j.type.RowType inputType =
         (io.github.zhztheplayer.velox4j.type.RowType) LogicalTypeConverter.toVLType(inputRowType);
     List<FieldAccessTypedExpr> groupingKeys = Utils.generateFieldAccesses(inputType, grouping);
